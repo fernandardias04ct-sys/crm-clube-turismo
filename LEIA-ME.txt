@@ -1,0 +1,6 @@
+CRM Clube Turismo - Render + Supabase
+1. Crie projeto Supabase. Em Connect, copie a URI Session pooler (porta 5432), substitua o marcador pela senha do banco, codificada para URL se necessário. Acrescente sslmode=require à URI.
+2. Crie repositório privado GitHub e envie todos os arquivos desta pasta, inclusive Dockerfile e render.yaml. Não envie senhas nem dados de clientes.
+3. No Render, New > Blueprint, conecte o repositório e confira plano Free. Informe DATABASE_URL e ADMIN_PASSWORD (mínimo 12 caracteres, exclusiva). SECRET_KEY será gerada pelo Render.
+4. Após deploy, abra a URL HTTPS fornecida pelo Render. Login admin e senha escolhida. Crie consultores em Configurações.
+5. Teste com dados fictícios. Não há migração automática de SQLite. Integrações externas, backups completos, auditoria e segurança de produção ainda pendentes. Todos os consultores veem os registros compartilhados, inclusive financeiro. Não use dados reais antes de revisar permissões e segurança.
