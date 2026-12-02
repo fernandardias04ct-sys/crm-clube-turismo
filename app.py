@@ -1,7 +1,9 @@
+import csv, io, unicodedata, zipfile
+from decimal import Decimal
 import os, psycopg, json, secrets, hmac, hashlib
 from psycopg.rows import dict_row
 from contextlib import contextmanager
-from flask import Flask, request, session, redirect, render_template_string, abort, Response
+from flask import Flask, request, session, redirect, render_template_string, abort, Response, flash, url_for
 app=Flask(__name__); app.secret_key=os.environ['SECRET_KEY']; app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=1024*1024)
 DB=os.environ['DATABASE_URL']
 modules={'Clientes':'Nome,WhatsApp,E-mail,Destino,Observações','Funil':'Cliente,Destino,Etapa,Valor,Próximo contato','Cotações':'Cliente,Destino,Ida,Volta,Hotel,Aéreo,Passageiros,Valor,Serviços','Pacotes':'Nome,Destino,Valor,Descrição','Reservas':'Cliente,Destino,Localizador,Ida,Volta,Valor,Situação','Financeiro':'Descrição,Tipo,Valor,Vencimento,Situação','Agenda':'Compromisso,Data,Horário,Observações','Marketing':'Campanha,Mensagem,Data','Pós-venda':'Cliente,Data,Etapa,Observações','Documentos':'Cliente,Tipo,Referência,Observações','Fornecedores':'Nome,Contato,E-mail,Observações','Automações':'Nome,Gatilho,Ação,Situação','Metas':'Nome,Valor,Período'}
@@ -15,7 +17,7 @@ with db() as c:
  if not c.execute('SELECT 1 FROM users').fetchone():
   p=os.environ.get('ADMIN_PASSWORD');
   if not p or len(p)<12: raise RuntimeError('Defina ADMIN_PASSWORD com pelo menos 12 caracteres')
-  s=secrets.token_hex(16);c.execute('INSERT INTO users VALUES(%s,%s,%s,%s)',('admin',s,hashpw(p,s),'admin'))
+  s=secrets.token_hex(16);c.execute('INSERT INTO users (name,salt,pw,role) VALUES(%s,%s,%s,%s)',('admin',s,hashpw(p,s),'admin'))
 @app.before_request
 def guard():
  if 'csrf' not in session:session['csrf']=secrets.token_hex(24)
@@ -28,7 +30,7 @@ def guard():
  if request.endpoint!='login' and not session.get('user'):return redirect('/login')
 BASE='''<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Clube Turismo CRM</title><style>body{margin:0;font:15px system-ui;background:#f1f5fa;color:#18334f}header{background:#0753a1;color:white;padding:20px;font-size:22px;font-weight:bold}header span{color:#ffdc43}nav{display:flex;flex-wrap:wrap;gap:8px;background:#12375d;padding:12px}nav a{color:white;text-decoration:none;padding:6px}main{max-width:1100px;margin:auto;padding:20px}article,form{background:white;padding:18px;border-radius:10px;margin:12px 0}input,select,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #b8c8da;border-radius:5px;margin:5px 0 12px}button,.btn{background:#0753a1;color:white;border:0;padding:10px 16px;border-radius:6px;text-decoration:none;cursor:pointer}small{color:#52677d}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.grid article{margin:0}h2{margin-top:0}a{color:#0753a1}pre{white-space:pre-wrap}</style><header>Clube Turismo <span>✈ CRM PRO</span></header>{% if session.user %}<nav>{% for m in menu %}<a href="/?m={{m|urlencode}}">{{m}}</a>{% endfor %}<a href="/logout">Sair</a></nav>{% endif %}<main>'''
 END='</main></html>'
-def page(body,**kw):return render_template_string(BASE+body+END,menu=['Dashboard']+list(modules)+['WhatsApp','IA','Relatórios','Configurações'],**kw)
+def page(body,**kw):return render_template_string(BASE+body+END,menu=['Dashboard']+list(modules)+['WhatsApp','IA','Relatórios']+(['Vendedores','Importar arquivos'] if session.get('role')=='admin' else [])+['Configurações'],**kw)
 @app.get('/health')
 def health():return 'ok'
 @app.route('/login',methods=['GET','POST'])
@@ -53,7 +55,14 @@ def home():
  if m=='WhatsApp':return page('''<h2>WhatsApp</h2><article><label>Telefone com DDD e país</label><input id="p" placeholder="5511999999999"><label>Mensagem</label><textarea id="t"></textarea><button onclick="window.open('https://wa.me/'+document.getElementById('p').value.replace(/\\D/g,'')+'?text='+encodeURIComponent(document.getElementById('t').value),'_blank','noopener')">Abrir WhatsApp</button><p>Envio manual. API oficial e extensão ainda não conectadas.</p></article>''')
  if m=='IA':return page('''<h2>Assistente comercial</h2><article><p>Gerador local de texto por modelo (não é IA generativa).</p><input id="d" placeholder="Destino"><input id="v" placeholder="Valor total" type="number"><button onclick="document.getElementById('o').value='✈️ CLUBE TURISMO – '+document.getElementById('d').value+'\\nValor total: R$ '+document.getElementById('v').value+'\\nConsulte disponibilidade e condições.'">Gerar promoção</button><textarea id="o" rows="6"></textarea></article>''')
  if m=='Configurações':
-  return page('''<h2>Configurações</h2>{% if session.role=='admin' %}<form method="post" action="/users"><input type="hidden" name="csrf" value="{{session.csrf}}"><label>Novo usuário</label><input name="name" required><label>Senha (mínimo 12 caracteres)</label><input name="password" type="password" minlength="12" required><select name="role"><option value="agent">Consultor</option><option value="admin">Administrador</option></select><button>Criar usuário</button></form>{% endif %}<article>Gmail, Google Agenda, API WhatsApp e IA generativa: configuração externa pendente.</article>''')
+  return page('''<h2>Configurações</h2>{% if session.role=='admin' %}<article><a class="btn" href="/?m=Vendedores">Gerenciar vendedores</a></article>{% endif %}<article>Gmail, Google Agenda, API WhatsApp e IA generativa: configuração externa pendente.</article>''')
+ if m=='Importar arquivos':
+  if session['role']!='admin':abort(403)
+  return page('''<h2>Importar arquivos</h2>{% for msg in get_flashed_messages() %}<article role="status">{{msg}}</article>{% endfor %}<form method="post" action="/import-records" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{session.csrf}}"><label>Módulo de destino</label><select name="module" id="mod">{% for k in mods %}<option>{{k}}</option>{% endfor %}</select><p><a href="/import-model?module=Clientes" onclick="this.href='/import-model?module='+encodeURIComponent(document.getElementById('mod').value)">Baixar modelo CSV (abre no Excel)</a></p><label>Arquivo CSV, XLSX ou JSON</label><input type="file" name="file" accept=".csv,.xlsx,.json" required><p>Até 1 MB e 2.000 registros. Use os cabeçalhos do modelo; Excel: primeira aba; JSON: lista de objetos. Telefones devem estar em formato texto.</p><button>Validar e importar</button></form>''',mods=modules)
+ if m=='Vendedores':
+  if session['role']!='admin':abort(403)
+  with db() as c: team=c.execute('SELECT name,role FROM users ORDER BY name').fetchall()
+  return page('''<h2>Vendedores</h2><div class="grid"><article><small>Vendedores cadastrados</small><h2>{{team|selectattr('role','equalto','agent')|list|length}}</h2></article><article><small>Administradores</small><h2>{{team|selectattr('role','equalto','admin')|list|length}}</h2></article></div>{% for category,message in get_flashed_messages(with_categories=true) %}<article role="status"><b>{{message}}</b></article>{% endfor %}{% if session.role=='admin' %}<h3>Cadastrar vendedor</h3><form method="post" action="/users"><input type="hidden" name="csrf" value="{{session.csrf}}"><label>Novo usuário (login único)</label><input name="name" required maxlength="100" autocomplete="off"><label>Senha (mínimo 12 caracteres)</label><input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required><label>Perfil</label><select name="role"><option value="agent">Vendedor / Consultor</option><option value="admin">Administrador</option></select><button>Criar usuário</button></form><h3>Equipe cadastrada ({{team|length}})</h3><p>Lista de contas cadastradas, não de usuários online.</p>{% for u in team %}<article><b>{{u.name}}</b> — {{'Administrador' if u.role=='admin' else 'Vendedor / Consultor'}}{% if u.role=='agent' %}<details><summary>Redefinir senha</summary><form method="post" action="/users/reset"><input type="hidden" name="csrf" value="{{session.csrf}}"><input type="hidden" name="name" value="{{u.name}}"><label>Nova senha (mínimo 12 caracteres)</label><input type="password" name="password" minlength="12" maxlength="256" autocomplete="new-password" required><button>Salvar nova senha</button></form></details>{% endif %}</article>{% endfor %}{% endif %}<article>Gmail, Google Agenda, API WhatsApp e IA generativa: configuração externa pendente.</article>''',team=team)
  counts={k:sum(r['module']==k for r in records) for k in modules};return page('<h2>{{m}}</h2><div class="grid">{% for k,v in counts.items() %}<article><small>{{k}}</small><h2>{{v}}</h2></article>{% endfor %}</div>{% if session.role=="admin" %}<p><a class="btn" href="/export">Exportar dados JSON</a></p>{% endif %}',m=m,counts=counts)
 @app.post('/save')
 def save():
@@ -69,21 +78,99 @@ def delete(i):
  if session['role']!='admin':abort(403)
  with db() as c:c.execute('DELETE FROM records WHERE id=%s',(i,))
  return redirect('/')
+def team_redirect(message,category='success'):
+ flash(message,category)
+ return redirect(url_for('home',m='Vendedores'))
 @app.post('/users')
 def users():
  if session['role']!='admin':abort(403)
  p=request.form.get('password','');role=request.form.get('role');name=request.form.get('name','').strip()
- if len(p)<12 or not name or role not in ('admin','agent'):abort(400)
+ if not 12<=len(p)<=256 or not 1<=len(name)<=100 or role not in ('admin','agent'):
+  return team_redirect('Informe um login válido e uma senha de 12 a 256 caracteres.','error')
  s=secrets.token_hex(16)
  try:
-  with db() as c:c.execute('INSERT INTO users VALUES(%s,%s,%s,%s)',(name,s,hashpw(p,s),role))
- except psycopg.IntegrityError:abort(409)
- return redirect('/?m=Configurações')
+  with db() as c:
+   created=c.execute('INSERT INTO users (name,salt,pw,role) VALUES(%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING RETURNING name',(name,s,hashpw(p,s),role)).fetchone()
+ except psycopg.IntegrityError:
+  app.logger.warning('Restrição de integridade ao cadastrar usuário',exc_info=True)
+  return team_redirect('O banco recusou o cadastro. Consulte o administrador técnico.','error')
+ if not created:return team_redirect('Este login já está cadastrado. Escolha outro ou redefina a senha na lista.','error')
+ return team_redirect('Usuário cadastrado com sucesso.')
+@app.post('/users/reset')
+def reset_user():
+ if session['role']!='admin':abort(403)
+ name=request.form.get('name','');p=request.form.get('password','')
+ if not 12<=len(p)<=256:return team_redirect('A senha deve ter de 12 a 256 caracteres.','error')
+ s=secrets.token_hex(16)
+ with db() as c:
+  updated=c.execute("UPDATE users SET salt=%s,pw=%s WHERE name=%s AND role='agent' RETURNING name",(s,hashpw(p,s),name)).fetchone()
+ if not updated:return team_redirect('Vendedor não encontrado.','error')
+ return team_redirect('Senha do vendedor atualizada com sucesso.')
 @app.get('/export')
 def export():
  if session['role']!='admin':abort(403)
  with db() as c:data=[dict(r) for r in c.execute('SELECT * FROM records')]
  return Response(json.dumps(data,ensure_ascii=False),mimetype='application/json',headers={'Content-Disposition':'attachment; filename=crm-backup.json'})
+@app.get('/import-model')
+def import_model():
+ if session['role']!='admin':abort(403)
+ m=request.args.get('module');
+ if m not in modules:abort(400)
+ out=io.StringIO();csv.writer(out,delimiter=';').writerow(modules[m].split(','))
+ return Response('\ufeff'+out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename=modelo.csv'})
+def parse_import(raw,ext,m):
+ fields=modules[m].split(',')
+ def norm(v):return ''.join(c for c in unicodedata.normalize('NFKD',str(v).strip().lower()) if not unicodedata.combining(c))
+ if ext=='.csv':
+  s=raw.decode('utf-8-sig'); dialect=csv.Sniffer().sniff(s[:4096],delimiters=',;\t'); rows=list(csv.DictReader(io.StringIO(s),dialect=dialect))
+ elif ext=='.json':rows=json.loads(raw)
+ elif ext=='.xlsx':
+  from openpyxl import load_workbook
+  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+   if sum(i.file_size for i in z.infolist())>20*1024*1024:raise ValueError('Planilha descompactada muito grande.')
+  w=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+  try:
+   it=w.active.iter_rows(values_only=True); headers=next(it,()); rows=[]
+   for i,r in enumerate(it):
+    if i>=2000:raise ValueError('Limite de 2.000 linhas.')
+    rows.append(dict(zip(headers,r)))
+  finally:w.close()
+ else:raise ValueError('Formato não aceito.')
+ if not isinstance(rows,list) or len(rows)>2000:raise ValueError('Use uma lista de até 2.000 registros.')
+ result=[]
+ for i,r in enumerate(rows,2):
+  if not isinstance(r,dict):raise ValueError(f'Registro {i} inválido.')
+  if not any(v is not None and str(v).strip() for v in r.values()):continue
+  d={norm(k):v for k,v in r.items()}; item={f:str(d.get(norm(f)) if d.get(norm(f)) is not None else '').strip() for f in fields}
+  if not item[fields[0]]:raise ValueError(f'Registro {i}: campo {fields[0]} obrigatório.')
+  if any(len(v)>10000 for v in item.values()):raise ValueError(f'Registro {i}: campo muito longo.')
+  if 'Valor' in item and item['Valor']:
+   v=item['Valor'].replace('R$','').strip();v=v.replace('.','').replace(',','.') if ',' in v else v
+   n=Decimal(v)
+   if not n.is_finite() or n<0 or n>Decimal('1000000000000'):raise ValueError(f'Registro {i}: valor inválido.')
+   item['Valor']=format(n,'f')
+  result.append(item)
+ if not result:raise ValueError('Nenhum registro encontrado.')
+ return result
+@app.post('/import-records')
+def import_records():
+ if session['role']!='admin':abort(403)
+ m=request.form.get('module'); f=request.files.get('file')
+ if m not in modules or not f:abort(400)
+ try:items=parse_import(f.read(),os.path.splitext(f.filename or '')[1].lower(),m)
+ except Exception:
+  flash('Arquivo inválido. Confira o modelo, os campos obrigatórios, valores e limite de 2.000 linhas. Nenhum registro importado.','error');return redirect(url_for('home',m='Importar arquivos'))
+ added=0
+ with db() as c:
+  c.execute('LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE')
+  seen={json.dumps(json.loads(r['data']),sort_keys=True,ensure_ascii=False) for r in c.execute('SELECT data FROM records WHERE module=%s',(m,))}
+  for item in items:
+   key=json.dumps(item,sort_keys=True,ensure_ascii=False)
+   if key in seen:continue
+   c.execute('INSERT INTO records(module,data,owner) VALUES(%s,%s,%s)',(m,json.dumps(item,ensure_ascii=False),session['user']));seen.add(key);added+=1
+ flash(f'{added} registros importados; {len(items)-added} duplicados ignorados.')
+ return redirect(url_for('home',m='Importar arquivos'))
+
 if __name__=='__main__':
  from waitress import serve
  serve(app,host='0.0.0.0',port=int(os.environ.get('PORT','8080')),threads=4)
